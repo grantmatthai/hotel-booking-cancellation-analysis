@@ -1,0 +1,1247 @@
+---
+title: "Predicting City Hotel Booking Cancellations - A Statistical Analysis"
+author: "Grant Matthai"
+date: "Fall 2026"
+output:
+  html_document: default
+  word_document: default
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = FALSE, warning = FALSE, message = FALSE, fig.width = 7, fig.height = 4, fig.align = "center")
+```
+
+```{r}
+# load in libraries
+library(tidyverse)
+library(scales)
+library(knitr)
+library(lubridate)
+library(pROC)
+library(patchwork)
+library(corrplot)
+library(caret)
+library(glmnet)
+library(ranger)
+library(gbm)
+library(xgboost)
+set.seed(53213)
+```
+
+```{r plot-setup}
+theme_set(
+  theme_minimal(base_size = 13) +
+    theme(
+      plot.title = element_text(
+        hjust = 0.5, face = "bold", size = 14,
+        margin = margin(b = 12)
+      ),
+      plot.title.position = "plot",
+      axis.title = element_text(face = "bold"),
+      panel.grid.minor = element_blank(),
+      legend.position = "bottom",
+      strip.text = element_text(face = "bold")
+    )
+)
+
+cb_colors <- c(
+  "Kept" = "#0072B2",
+  "Canceled" = "#D55E00"
+)
+```
+
+## Task Description
+
+```{r load-data}
+# load the data and filter to the city hotel
+url <- "https://raw.githubusercontent.com/rfordatascience/tidytuesday/master/data/2020/2020-02-11/hotels.csv"
+
+# file uses "NULL" for missing values in some columns, so tell read_csv to treat it as NA
+hotels_raw <- read_csv(url, na = c("", "NA", "NULL"), show_col_types = FALSE)
+
+city_raw <- hotels_raw %>%
+  filter(hotel == "City Hotel") %>%
+  select(-hotel) # constant within the city hotel, so no new info is added
+
+n_raw <- nrow(city_raw)
+```
+
+The objective of this analysis is to predict whether a city hotel booking will be canceled using information available at the time of booking. Statistical classification models will be evaluated on their ability to identify bookings at risk of cancellation and determine which booking characteristics are associated with cancellation probability. These results may help hotel management in the future improve occupancy forecasting and reduce potential revenue losses associated with cancellations.
+
+## Data Description & Cleaning
+
+The Hotel Booking Demand dataset (Antonio, de Almeida, & Nunes, 2019) contains booking information for both a city hotel and a resort hotel in Portugal. This analysis focuses exclusively on the city hotel, resulting in an initial sample of 79,330 bookings with arrival dates ranging from July 2015 to August 2017.
+
+Each observation represents a hotel booking, and the binary response variable, `is_canceled`, indicates whether the booking was canceled (1) or not canceled (0). The dataset contains both numerical and categorical predictors describing booking characteristics, guest demographics, reservation history, and hotel accommodations.
+
+```{r missing-values}
+missing_tbl <- city_raw %>%
+  summarise(across(everything(), ~ sum(is.na(.x)))) %>%
+  pivot_longer(everything(), names_to = "variable", values_to = "n_missing") %>%
+  filter(n_missing > 0) %>%
+  mutate(pct_missing = percent(n_missing / n_raw, accuracy = 0.01)) %>%
+  arrange(desc(n_missing))
+
+missing_tbl %>%
+  mutate(missing = paste0(comma(n_missing), " (", pct_missing, ")")) %>%
+  select(variable, missing) %>%
+  pivot_wider(names_from = variable, values_from = missing) %>%
+  knitr::kable(
+    caption = "Table 1: Missing values by variable, n (%)",
+    align = "c"
+  )
+```
+
+There are four variables with missing values: `company`, `agent`, `country`, and `children`. For `company` and `agent`, I assumed that a missing value meant "no company/agent involved", so I recoded these as indicator variables rather than dropping rows. Missing `country` values are filled with "Unknown", and missing `children` values are filled with 0.
+
+```{r duplicates}
+n_dups <- sum(duplicated(city_raw))
+pct_dups <- n_dups / n_raw
+```
+```{r}
+# compare cancellation rates before and after removing duplicates
+remove_dups_effect <- tibble(
+  Dataset = c("Original", "Duplicates Removed"),
+  Bookings = c(nrow(city_raw), nrow(distinct(city_raw))),
+  Cancellation_Rate = c(
+    mean(city_raw$is_canceled),
+    mean(distinct(city_raw)$is_canceled)
+  )
+) %>%
+  mutate(Cancellation_Rate = scales::percent(
+    Cancellation_Rate, accuracy = 0.1
+  ))
+```
+
+The dataset contains 25,902 redundant rows (32.7%), with 81% concentrated in group and offline travel-agent bookings, suggesting multiple rooms may share identical reservation details. Removing duplicates reduces the cancellation rate from 41.7% to 30.1%. Given the lack of a unique booking identifier, duplicates were retained under the assumption that they represent valid reservations. An arrival-date-based split prevents identical records from crossing data partitions, although potential dependence among bookings remains a limitation.
+
+```{r}
+remove_dups <- FALSE
+
+city <- city_raw %>%
+  { if (remove_dups) distinct(.) else . } %>%
+  mutate(
+    children = replace_na(children, 0),     # only 4 missing; assume none
+    country  = replace_na(country, "Unknown"), # missing countries recoded as unknown
+    has_agent   = !is.na(agent),
+    has_company = !is.na(company)
+  ) %>%
+  filter(adults + children + babies > 0) %>%   # 167 zero-guest rows (data errors)
+  filter(adr <= 1000) %>%                      # 1 extreme rate (5,400), treated as an entry error
+  select(-reservation_status, -reservation_status_date) %>%  # leakage: encode the outcome
+  mutate(canceled = factor(is_canceled, levels = c(0, 1),
+                           labels = c("Kept", "Canceled")))
+
+cleaning_log <- tibble(
+  Step = c("Raw city-hotel bookings",
+           "After removing zero-guest rows and the adr outlier"),
+  Rows = c(n_raw, nrow(city))
+)
+
+knitr::kable(cleaning_log, format.args = list(big.mark = ","), caption = "Table 2: Row Comparison After Cleaning")
+```
+
+After removing data entries with zero guests and a data entry with an extreme outlier for "Average Daily Rate", the row count drops from 79,330 to 79,162
+
+## Exploratory Data Analysis
+
+```{r class-balance}
+overall_rate <- mean(city$is_canceled)
+
+city %>%
+  count(canceled) %>%
+  mutate(
+    pct = n / sum(n),
+    bookings = paste0(comma(n), " (", percent(pct, accuracy = 0.1), ")")
+  ) %>%
+  select(canceled, bookings) %>%
+  pivot_wider(names_from = canceled, values_from = bookings) %>%
+  knitr::kable(
+    caption = "Table 3: Bookings by Cancellation Status",
+    align = "c"
+  )
+```
+
+Overall, the city hotel has a cancellation rate of 41.8%. Since more bookings are kept than canceled, this gives way to the issue of imbalanced data, which will be addressed later in the analysis. Diving into the individual variables reveals interesting patterns in regards to the characteristics of city hotel cancellations.
+
+```{r helper}
+# Reusable helper: cancellation rate by grouping variable
+cancel_plot <- function(data, var, title, xlab = NULL, min_n = 100,
+                        flip = FALSE, reorder = TRUE) {
+  d <- data %>%
+    group_by(level = {{ var }}) %>%
+    summarise(n = n(), rate = mean(is_canceled), .groups = "drop") %>%
+    filter(n >= min_n)
+
+  if (reorder) d <- mutate(d, level = fct_reorder(as.character(level), rate))
+
+  p <- ggplot(d, aes(level, rate)) +
+    geom_col(fill = cb_colors[["Canceled"]], width = 0.7) +
+    geom_text(aes(label = percent(rate, accuracy = 0.1)),
+              hjust = if (flip) -0.05 else 0.5,
+              vjust = if (flip) 0.5 else -0.4,
+              size = 3) +
+    scale_y_continuous(labels = percent_format(),
+                       limits = c(0, 1),
+                       expand = expansion(mult = c(0, 0.10))) +
+    labs(title = title, x = xlab, y = "Cancellation Rate") +
+    theme(panel.grid.major.x = element_blank())
+
+  if (flip) p <- p + coord_flip()
+  p
+}
+```
+
+```{r cancellation-rates, fig.width=10, fig.height=6, out.width="100%", fig.cap="Figure 1: Observed cancellation rates by lead time, special requests, market segment, and deposit type."}
+p1 <- city %>%
+  mutate(lead_bucket = cut(lead_time,
+                           breaks = c(-1, 7, 30, 90, 180, 365, Inf),
+                           labels = c("0-7", "8-30", "31-90",
+                                      "91-180", "181-365", "365+"))) %>%
+  cancel_plot(lead_bucket, "Lead Time",
+              xlab = "Days between Booking and Arrival",
+              reorder = FALSE)
+
+p2 <- city %>%
+  cancel_plot(market_segment, "Market Segment",
+              flip = FALSE)
+
+p3 <- city %>%
+  cancel_plot(deposit_type, "Deposit Type",
+              flip = FALSE, min_n = 1)
+
+p4 <- city %>%
+  mutate(requests = factor(pmin(total_of_special_requests, 3),
+                           labels = c("0", "1", "2", "3+"))) %>%
+  cancel_plot(requests, "Special Requests",
+              xlab = "Number of Special Requests",
+              reorder = FALSE)
+
+combined <- (p1 | p4) / (p2 | p3)
+
+combined <- combined & 
+  labs(caption = NULL) &
+  theme(
+    plot.title = element_text(size = 11, face = "bold"),
+    axis.title = element_text(size = 9),
+    axis.text = element_text(size = 8)
+  )
+
+combined
+```
+
+Figure 1 shows cancellation rates across several booking characteristics (two numeric, two categorical). 
+
+`lead_time` is a numeric variable measuring the days between booking and arrival. As the lead time increases, cancellation rates tend to increase. `total_of_special_requests` shows another interesting relationship - the more special requests, the lower the cancellation rate.
+
+```{r include=FALSE}
+city %>%
+  filter(deposit_type == "Non Refund") %>%
+  count(market_segment, sort = TRUE) %>%
+  mutate(proportion = n / sum(n))
+```
+
+A surprising find is that non-refundable bookings have a 99.8% cancellation rate. 97.26% of such bookings are in "Groups" and "Offline TA/TO", suggesting this may be a result of speculative block reservations, where travel agencies hold many identical rooms far in advance and release them en masse.
+ 
+```{r numeric-dist, fig.width=9, fig.height=3.5, fig.align="center", fig.cap="Figure 2: Distributions of lead time and average daily rate by booking cancellation status."}
+p5 <- city %>%
+  select(canceled, lead_time, adr) %>%
+  pivot_longer(-canceled) %>%
+  mutate(name = recode(name,
+                       lead_time = "Lead Time (Days)",
+                       adr = "Average Daily Rate (EUR)")) %>%
+  ggplot(aes(value, fill = canceled, color = canceled)) +
+  geom_density(alpha = 0.5, linewidth = 0.8) +
+  facet_wrap(~ name, scales = "fixed") +
+  coord_cartesian(xlim = c(0, 365), expand = FALSE) +
+  scale_x_continuous(breaks = seq(0, 365, 50)) +
+  scale_fill_manual(values = cb_colors) +
+  scale_color_manual(values = cb_colors) +
+  labs(x = NULL, y = "Density",
+       fill = NULL, color = NULL, caption = NULL) +
+  theme(
+    plot.title = element_text(size = 11, face = "bold"),
+    axis.title = element_text(size = 9),
+    axis.text = element_text(size = 8),
+    strip.text = element_text(size = 11, face = "bold"),
+    legend.text = element_text(size = 8),
+    legend.position = "bottom"
+  )
+
+p5
+```
+
+Figure 2 shows substantial overlap in ADR distributions between kept and canceled bookings. In contrast, kept bookings are concentrated at shorter lead times, while canceled bookings are more widely distributed. This suggests that lead time may be a stronger predictor of cancellation than ADR.
+
+## Class Imbalance
+
+To address mild class imbalance, four approaches were compared: no adjustment, random undersampling, random oversampling, and inverse-frequency class weighting.
+
+The data were partitioned chronologically by arrival date, with July 2015 through December 2016 (51,716 rows) used for training and January 2017 through August 2017 (27,446 rows) reserved for testing.
+
+A baseline logistic regression model was used to compare class imbalance adjustments. I implemented 5-fold expanding-window cross-validation within the training dataset to compare class imbalance adjustments while preserving the temporal structure of the data.
+
+```{r}
+# create arrival date and arrange chronologically
+model_data <- city %>%
+  mutate(
+    arrival_date = make_date(
+      arrival_date_year,
+      match(arrival_date_month, month.name),
+      arrival_date_day_of_month
+    )
+  ) %>%
+  arrange(arrival_date)
+
+# chronological train/test split
+cutoff <- as.Date("2017-01-01")
+
+train <- model_data %>%
+  filter(arrival_date < cutoff)
+
+test <- model_data %>%
+  filter(arrival_date >= cutoff)
+
+# summarize data partitions
+split_summary <- bind_rows(
+  train %>% mutate(Dataset = "Training"),
+  test %>% mutate(Dataset = "Testing")
+) %>%
+  group_by(Dataset) %>%
+  summarise(
+    Bookings = n(),
+    Start_Date = min(arrival_date),
+    End_Date = max(arrival_date),
+    Canceled = sum(is_canceled),
+    Kept = sum(1 - is_canceled),
+    Cancellation_Rate = percent(
+      mean(is_canceled), accuracy = 0.1
+    ),
+    .groups = "drop"
+  )
+```
+
+```{r}
+# create chronological cross-validation folds
+train_dates <- sort(unique(train$arrival_date))
+n_dates <- length(train_dates)
+
+# use first 50% of training dates as initial window
+initial_window <- floor(n_dates * 0.5)
+
+# divide remaining dates into five validation periods
+boundaries <- floor(seq(
+  from = initial_window,
+  to = n_dates,
+  length.out = 6
+))
+
+cv_index <- vector("list", 5)
+cv_index_out <- vector("list", 5)
+
+for (i in seq_len(5)) {
+
+  training_dates <- train_dates[
+    seq_len(boundaries[i])
+  ]
+
+  validation_dates <- train_dates[
+    (boundaries[i] + 1):boundaries[i + 1]
+  ]
+
+  cv_index[[i]] <- which(
+    train$arrival_date %in% training_dates
+  )
+
+  cv_index_out[[i]] <- which(
+    train$arrival_date %in% validation_dates
+  )
+}
+
+names(cv_index) <- paste0("Fold", 1:5)
+names(cv_index_out) <- paste0("Fold", 1:5)
+```
+
+```{r class-imbalance-comparison}
+# define baseline logistic regression formula
+imbalance_formula <- is_canceled ~
+  lead_time +
+  adr +
+  total_of_special_requests +
+  market_segment
+
+# reusable model evaluation function
+evaluate_model <- function(actual, prob, threshold = 0.5) {
+
+  predicted <- ifelse(prob >= threshold, 1, 0)
+
+  tp <- sum(predicted == 1 & actual == 1)
+  tn <- sum(predicted == 0 & actual == 0)
+  fp <- sum(predicted == 1 & actual == 0)
+  fn <- sum(predicted == 0 & actual == 1)
+
+  accuracy <- (tp + tn) / length(actual)
+  sensitivity <- tp / (tp + fn)
+  specificity <- tn / (tn + fp)
+  precision <- ifelse(tp + fp == 0, 0, tp / (tp + fp))
+
+  f1 <- ifelse(
+    precision + sensitivity == 0, 0,
+    2 * precision * sensitivity / (precision + sensitivity)
+  )
+
+  balanced_accuracy <- (sensitivity + specificity) / 2
+
+  auc <- as.numeric(pROC::auc(
+    pROC::roc(
+      actual, prob,
+      levels = c(0, 1),
+      direction = "<",
+      quiet = TRUE
+    )
+  ))
+
+  tibble(
+    Accuracy = accuracy,
+    Sensitivity = sensitivity,
+    Specificity = specificity,
+    Precision = precision,
+    F1 = f1,
+    Balanced_Accuracy = balanced_accuracy,
+    AUC = auc,
+    Brier = mean((actual - prob)^2)
+  )
+}
+
+# compare class imbalance adjustments across all five folds
+imbalance_results <- map_dfr(seq_len(5), function(i) {
+
+  # extract training and validation observations
+  fold_train <- train[cv_index[[i]], ]
+  fold_val <- train[cv_index_out[[i]], ]
+
+  # separate majority and minority classes
+  kept <- fold_train %>%
+    filter(is_canceled == 0)
+
+  canceled <- fold_train %>%
+    filter(is_canceled == 1)
+
+  n_kept <- nrow(kept)
+  n_canceled <- nrow(canceled)
+  n_total <- nrow(fold_train)
+
+  # 1. no class imbalance adjustment
+  model_original <- glm(
+    imbalance_formula,
+    data = fold_train,
+    family = binomial
+  )
+
+  # 2. random undersampling
+  train_under <- bind_rows(
+    kept %>% slice_sample(n = n_canceled),
+    canceled
+  )
+
+  model_under <- glm(
+    imbalance_formula,
+    data = train_under,
+    family = binomial
+  )
+
+  # 3. random oversampling
+  train_over <- bind_rows(
+    kept,
+    canceled,
+    canceled %>%
+      slice_sample(
+        n = n_kept - n_canceled,
+        replace = TRUE
+      )
+  )
+
+  model_over <- glm(
+    imbalance_formula,
+    data = train_over,
+    family = binomial
+  )
+
+  # 4. inverse-frequency class weighting
+  train_weighted <- fold_train %>%
+    mutate(
+      class_weight = if_else(
+        is_canceled == 1,
+        n_total / (2 * n_canceled),
+        n_total / (2 * n_kept)
+      )
+    )
+
+  model_weighted <- glm(
+    imbalance_formula,
+    data = train_weighted,
+    weights = class_weight,
+    family = binomial
+  )
+
+  # store models in a named list
+  models <- list(
+    "No Adjustment" = model_original,
+    "Undersampling" = model_under,
+    "Oversampling" = model_over,
+    "Class Weighting" = model_weighted
+  )
+
+  # evaluate models on unchanged validation data
+  imap_dfr(models, function(model, method) {
+
+    prob <- predict(
+      model,
+      newdata = fold_val,
+      type = "response"
+    )
+
+    evaluate_model(fold_val$is_canceled, prob) %>%
+      mutate(
+        Fold = i,
+        Method = method,
+        .before = 1
+      )
+  })
+})
+
+# summarize mean performance across validation folds
+imbalance_summary <- imbalance_results %>%
+  group_by(Method) %>%
+  summarise(
+    across(
+      c(Accuracy, Sensitivity, Specificity,
+        Precision, F1, Balanced_Accuracy,
+        AUC, Brier),
+      mean
+    ),
+    .groups = "drop"
+  ) %>%
+  arrange(desc(F1))
+
+knitr::kable(
+  imbalance_summary,
+  digits = 3,
+  caption = "Table 4: Cross-Validated Performance by Class Imbalance Adjustment",
+  align = "c"
+)
+```
+
+Class imbalance adjustments improved sensitivity and F1-score but had negligible effects on ROC-AUC. The unadjusted model achieved the highest accuracy (0.717) and lowest Brier score (0.190). Given the mild imbalance, the original class distribution was retained, with classification threshold optimization considered instead.
+
+## Variable Correlation
+
+Another important consideration is the degree of association among predictor variables, as strong relationships may introduce redundancy, contribute to multicollinearity, and complicate model interpretation.
+
+```{r predictor-correlations}
+# select numerical predictors
+numeric_predictors <- train %>%
+  select(where(is.numeric)) %>%
+  select(-is_canceled, -agent, -company) %>%
+  select(where(~ sd(.x, na.rm = TRUE) > 0))
+
+# function to extract unique correlation pairs
+extract_pairs <- function(matrix) {
+  indices <- which(upper.tri(matrix), arr.ind = TRUE)
+
+  tibble(
+    Predictor_1 = rownames(matrix)[indices[, 1]],
+    Predictor_2 = colnames(matrix)[indices[, 2]],
+    Correlation = matrix[indices]
+  ) %>%
+    arrange(desc(abs(Correlation)))
+}
+
+# 1. Pearson correlation
+cor_matrix_pearson <- cor(
+  numeric_predictors,
+  use = "pairwise.complete.obs",
+  method = "pearson"
+)
+
+pearson_pairs <- extract_pairs(cor_matrix_pearson)
+
+# 2. Spearman correlation
+cor_matrix_spearman <- cor(
+  numeric_predictors,
+  use = "pairwise.complete.obs",
+  method = "spearman"
+)
+
+spearman_pairs <- extract_pairs(cor_matrix_spearman)
+
+# 3. Cramer's V for categorical predictors
+categorical_predictors <- train %>%
+  select(where(~ is.character(.x) |
+                 is.factor(.x) |
+                 is.logical(.x))) %>%
+  select(-canceled) %>%
+  mutate(is_repeated_guest = factor(train$is_repeated_guest))
+
+# function to calculate Cramer's V
+cramers_v <- function(x, y) {
+  counts <- table(x, y)
+
+  counts <- counts[
+    rowSums(counts) > 0,
+    colSums(counts) > 0,
+    drop = FALSE
+  ]
+
+  if (min(dim(counts)) < 2) return(NA_real_)
+
+  expected <- outer(
+    rowSums(counts),
+    colSums(counts)
+  ) / sum(counts)
+
+  chi_squared <- sum((counts - expected)^2 / expected)
+
+  sqrt(chi_squared / (sum(counts) * (min(dim(counts)) - 1)))
+}
+
+# generate all unique categorical predictor pairs
+cat_combinations <- combn(
+  names(categorical_predictors), 2,
+  simplify = FALSE
+)
+
+cramers_pairs <- map_dfr(cat_combinations, function(pair) {
+  tibble(
+    Predictor_1 = pair[1],
+    Predictor_2 = pair[2],
+    Correlation = cramers_v(
+      categorical_predictors[[pair[1]]],
+      categorical_predictors[[pair[2]]]
+    )
+  )
+}) %>%
+  arrange(desc(Correlation))
+
+# combine associations with an absolute magnitude of 0.7 or greater
+correlation_summary <- bind_rows(
+  pearson_pairs %>%
+    mutate(Method = "Pearson"),
+  spearman_pairs %>%
+    mutate(Method = "Spearman"),
+  cramers_pairs %>%
+    mutate(Method = "Cramer's V")
+) %>%
+  filter(abs(Correlation) >= 0.7) %>%
+  select(Method, Predictor_1, Predictor_2, Correlation) %>%
+  arrange(desc(abs(Correlation)))
+
+knitr::kable(
+  correlation_summary,
+  digits = 3,
+  caption = "Table 5: Strong Associations Among Predictors",
+  align = "c"
+)
+```
+
+Pearson correlations revealed no strong linear relationships, while Spearman identified a strong association between repeat guests and previous non-canceled bookings (0.727). Cramér's V revealed strong associations among market segment, distribution channel, and company and travel agent involvement (0.701–0.855), suggesting potential predictor redundancy.
+
+## Feature Engineering
+
+The following features were created to ease interpretation and analysis:
+
+```{r}
+# feature engineering
+engineer_features <- function(data) {
+  data %>%
+    mutate(
+      total_nights = stays_in_weekend_nights + stays_in_week_nights,
+
+      weekend_proportion = if_else(
+        total_nights > 0,
+        stays_in_weekend_nights / total_nights,
+        0
+      ),
+
+      total_guests = adults + children + babies,
+
+      has_children = as.integer(children + babies > 0),
+
+      previous_bookings = previous_cancellations +
+        previous_bookings_not_canceled,
+
+      previous_cancel_rate = if_else(
+        previous_bookings > 0,
+        previous_cancellations / previous_bookings,
+        0
+      ), 
+      
+      estimated_booking_value = adr * total_nights
+    )
+}
+
+train_fe <- engineer_features(train)
+test_fe <- engineer_features(test)
+```
+
+- `total_nights`: Weekday nights + weekend nights.
+- `weekend_proportion`: Proportion of total nights spent on weekends (0 if no nights booked).
+- `total_guests`: Adults + children + babies.
+- `has_children`: Indicator variable for bookings involving children or babies.
+- `previous_bookings`: Previous canceled + non-canceled bookings.
+- `previous_cancel_rate`: Proportion of previous bookings canceled (0 if no booking history).
+- `estimated_booking_value`: Average Daily Rate x total nights
+
+Identical transformations were applied to the training and testing sets.
+
+## Model Construction & Comparison
+
+Logistic regression, regularized logistic regression (ridge and LASSO), random forest, and gradient boosting models were compared. The data were partitioned chronologically by arrival date, with 51,716 bookings used for training and 27,446 for testing. Five-fold forward-chaining cross-validation was used for model tuning. Only predictors intended to represent information available at the time of booking were included.
+
+- *Direct Data Leakage:* `reservation_status`, `reservation_status_date`
+- *Potential Data Leakage:* `assigned_room_type`, `booking_changes`,
+  `days_in_waiting_list`, `deposit_type`
+- *High Dimensionality:* `country`, `agent`, `company`
+- *Temporal Simplification:* `arrival_date_year`,
+  `arrival_date_week_number`, `arrival_date_day_of_month`
+- *Predictor Redundancy:* `distribution_channel`
+- *Replaced by Engineered Features:* `stays_in_weekend_nights`,
+  `stays_in_week_nights`, `adults`, `children`, `babies`,
+  `previous_cancellations`, `previous_bookings_not_canceled`
+  
+```{r}
+# predictor selection
+select_predictors <- function(data) {
+  data %>%
+    select(-any_of(c(
+      # direct and potential data leakage
+      "reservation_status",
+      "reservation_status_date",
+      "assigned_room_type",
+      "booking_changes",
+      "days_in_waiting_list",
+      "deposit_type",
+
+      # high dimensionality
+      "country",
+      "agent",
+      "company",
+
+      # replaced by engineered features
+      "stays_in_weekend_nights",
+      "stays_in_week_nights",
+      "adults",
+      "children",
+      "babies",
+      "previous_cancellations",
+      "previous_bookings_not_canceled",
+
+      # temporal simplification
+      "arrival_date_year",
+      "arrival_date_week_number",
+      "arrival_date_day_of_month",
+
+      # predictor redundancy
+      "distribution_channel",
+
+      # partitioning and duplicate response
+      "arrival_date",
+      "canceled"
+    )))
+}
+
+train_model <- select_predictors(train_fe)
+test_model <- select_predictors(test_fe)
+```
+
+```{r model-construction, fig.width=10, fig.height=5, fig.cap="Figure 3: Gradient boosting confusion matrix (left) and ROC curves comparing all five models on the testing set (right)."}
+# ============================================================
+# 1. MODEL PREPARATION
+# ============================================================
+
+train_y <- factor(
+  train_model$is_canceled,
+  levels = c(1, 0),
+  labels = c("Canceled", "Kept")
+)
+
+test_y <- factor(
+  test_model$is_canceled,
+  levels = c(1, 0),
+  labels = c("Canceled", "Kept")
+)
+
+train_x <- train_model %>% select(-is_canceled)
+test_x <- test_model %>% select(-is_canceled)
+
+# align categorical levels using training data
+for (v in names(train_x)) {
+  if (is.character(train_x[[v]]) || is.factor(train_x[[v]])) {
+
+    train_x[[v]] <- factor(train_x[[v]])
+
+    train_levels <- levels(train_x[[v]])
+    most_common <- names(which.max(table(train_x[[v]])))
+
+    test_values <- as.character(test_x[[v]])
+    test_values[!test_values %in% train_levels] <- most_common
+
+    test_x[[v]] <- factor(test_values, levels = train_levels)
+  }
+}
+
+# remove constant predictors before dummy encoding
+keep <- sapply(train_x, function(x) length(unique(x)) > 1)
+
+train_x <- train_x[, keep, drop = FALSE]
+test_x <- test_x[, keep, drop = FALSE]
+
+# dummy encoding
+dummy_model <- dummyVars(~ ., data = train_x, fullRank = TRUE)
+
+train_x <- as.data.frame(predict(dummy_model, newdata = train_x))
+test_x <- as.data.frame(predict(dummy_model, newdata = test_x))
+
+# remove zero-variance predictors
+nzv <- nearZeroVar(train_x, saveMetrics = TRUE)
+keep <- !nzv$zeroVar
+
+train_x <- train_x[, keep, drop = FALSE]
+test_x <- test_x[, keep, drop = FALSE]
+
+# ============================================================
+# 2. CROSS-VALIDATION
+# ============================================================
+
+cv_control <- trainControl(
+  method = "cv",
+  number = 5,
+  index = cv_index,
+  indexOut = cv_index_out,
+  classProbs = TRUE,
+  summaryFunction = twoClassSummary,
+  savePredictions = "final",
+  allowParallel = TRUE
+)
+
+# ============================================================
+# 3. MODEL FITTING
+# ============================================================
+
+# logistic regression
+fit_logistic <- train(
+  x = train_x,
+  y = train_y,
+  method = "glm",
+  family = binomial(),
+  metric = "ROC",
+  trControl = cv_control
+)
+
+# ridge regression
+fit_ridge <- train(
+  x = train_x,
+  y = train_y,
+  method = "glmnet",
+  metric = "ROC",
+  trControl = cv_control,
+  tuneGrid = expand.grid(
+    alpha = 0,
+    lambda = 10^seq(-4, 0, length.out = 5)
+  )
+)
+
+# LASSO regression
+fit_lasso <- train(
+  x = train_x,
+  y = train_y,
+  method = "glmnet",
+  metric = "ROC",
+  trControl = cv_control,
+  tuneGrid = expand.grid(
+    alpha = 1,
+    lambda = 10^seq(-4, 0, length.out = 5)
+  )
+)
+
+# random forest
+p <- ncol(train_x)
+
+rf_grid <- expand.grid(
+  mtry = unique(pmax(1, pmin(p, c(
+    floor(sqrt(p)),
+    floor(p / 3),
+    floor(p / 2)
+  )))),
+  splitrule = "gini",
+  min.node.size = 10
+)
+
+fit_rf <- train(
+  x = train_x,
+  y = train_y,
+  method = "ranger",
+  metric = "ROC",
+  trControl = cv_control,
+  tuneGrid = rf_grid,
+  num.trees = 200,
+  num.threads = 2,
+  importance = "none"
+)
+
+# gradient boosting
+gbm_grid <- expand.grid(
+  n.trees = c(100, 200),
+  interaction.depth = c(2, 4),
+  shrinkage = 0.1,
+  n.minobsinnode = 10
+)
+
+fit_gbm <- train(
+  x = train_x,
+  y = train_y,
+  method = "gbm",
+  metric = "ROC",
+  trControl = cv_control,
+  tuneGrid = gbm_grid,
+  verbose = FALSE
+)
+
+# combine fitted models
+models <- list(
+  "Logistic Regression" = fit_logistic,
+  "Ridge Regression" = fit_ridge,
+  "LASSO Regression" = fit_lasso,
+  "Random Forest" = fit_rf,
+  "Gradient Boosting" = fit_gbm
+)
+
+# ============================================================
+# 4. CLASSIFICATION THRESHOLD OPTIMIZATION
+# ============================================================
+
+# maximize F1 using out-of-fold predictions
+find_threshold <- function(model) {
+
+  cv_pred <- model$pred
+  actual <- as.integer(cv_pred$obs == "Canceled")
+  prob <- cv_pred$Canceled
+
+  thresholds <- seq(0.05, 0.95, by = 0.01)
+
+  f1_scores <- sapply(thresholds, function(t) {
+
+    predicted <- as.integer(prob >= t)
+
+    tp <- sum(predicted == 1 & actual == 1)
+    fp <- sum(predicted == 1 & actual == 0)
+    fn <- sum(predicted == 0 & actual == 1)
+
+    ifelse(
+      2 * tp + fp + fn == 0,
+      0,
+      2 * tp / (2 * tp + fp + fn)
+    )
+  })
+
+  thresholds[which.max(f1_scores)]
+}
+
+model_thresholds <- sapply(models, find_threshold)
+
+# ============================================================
+# 5. TEST SET PERFORMANCE
+# ============================================================
+
+# predicted cancellation probabilities
+test_probs <- lapply(models, function(model) {
+  predict(model, newdata = test_x, type = "prob")$Canceled
+})
+
+actual <- as.integer(test_y == "Canceled")
+
+# calculate performance metrics
+model_results <- map_dfr(names(models), function(name) {
+
+  prob <- test_probs[[name]]
+  cutoff <- model_thresholds[[name]]
+  pred <- as.integer(prob >= cutoff)
+
+  tp <- sum(pred == 1 & actual == 1)
+  tn <- sum(pred == 0 & actual == 0)
+  fp <- sum(pred == 1 & actual == 0)
+  fn <- sum(pred == 0 & actual == 1)
+
+  tibble(
+    Model = name,
+    Cutoff = cutoff,
+    AUC = as.numeric(pROC::auc(
+      actual, prob,
+      levels = c(0, 1),
+      direction = "<",
+      quiet = TRUE
+    )),
+    Accuracy = (tp + tn) / length(actual),
+    Recall = tp / (tp + fn),
+    Specificity = tn / (tn + fp),
+    Precision = ifelse(tp + fp == 0, 0, tp / (tp + fp)),
+    F1 = 2 * tp / (2 * tp + fp + fn),
+    Brier = mean((actual - prob)^2)
+  )
+}) %>%
+  arrange(desc(AUC))
+
+# model comparison table
+model_results %>%
+  mutate(across(
+    c(Accuracy, Recall, Specificity, Precision),
+    ~ scales::percent(.x, accuracy = 0.1)
+  )) %>%
+  knitr::kable(
+    digits = 3,
+    caption = paste0(
+      "Table 6: Model Performance on the Testing Set. ",
+      "Models were trained on ",
+      scales::comma(nrow(train_x)),
+      " bookings and evaluated on ",
+      scales::comma(nrow(test_x)),
+      " bookings."
+    ),
+    align = "c"
+  )
+
+# ============================================================
+# 6. BEST MODEL SELECTION
+# ============================================================
+
+# select best model using cross-validation AUC
+cv_auc <- sapply(models, function(model) {
+  max(model$results$ROC, na.rm = TRUE)
+})
+
+best_model <- names(which.max(cv_auc))
+best_cutoff <- model_thresholds[[best_model]]
+best_prob <- test_probs[[best_model]]
+
+best_pred <- factor(
+  ifelse(best_prob >= best_cutoff, "Canceled", "Kept"),
+  levels = c("Kept", "Canceled")
+)
+
+# ============================================================
+# 7. CONFUSION MATRIX
+# ============================================================
+
+cm_data <- as.data.frame(table(
+  Actual = factor(test_y, levels = c("Kept", "Canceled")),
+  Predicted = best_pred
+)) %>%
+  mutate(Correct = Actual == Predicted)
+
+p_cm <- ggplot(cm_data, aes(Predicted, Actual)) +
+  geom_tile(
+    aes(fill = Correct),
+    color = "white",
+    linewidth = 1.5
+  ) +
+  geom_text(
+    aes(label = scales::comma(Freq)),
+    size = 5,
+    fontface = "bold"
+  ) +
+  scale_fill_manual(values = c(
+    "TRUE" = "#DCEFD5",
+    "FALSE" = "#F5D6D6"
+  )) +
+  scale_y_discrete(limits = c("Canceled", "Kept")) +
+  coord_equal() +
+  labs(
+    title = paste(best_model, "Confusion Matrix"),
+    subtitle = paste("Cutoff =", round(best_cutoff, 3)),
+    x = "Predicted Booking Status",
+    y = "Actual Booking Status"
+  ) +
+  theme(
+    legend.position = "none",
+    panel.grid = element_blank()
+  )
+
+# ============================================================
+# 8. ROC CURVES
+# ============================================================
+
+roc_list <- lapply(test_probs, function(prob) {
+  pROC::roc(
+    actual, prob,
+    levels = c(0, 1),
+    direction = "<",
+    quiet = TRUE
+  )
+})
+
+# operating point of selected model
+operating_point <- tibble(
+  FPR = mean(best_pred[actual == 0] == "Canceled"),
+  TPR = mean(best_pred[actual == 1] == "Canceled")
+)
+
+p_roc <- pROC::ggroc(
+  roc_list,
+  legacy.axes = TRUE,
+  linewidth = 1
+) +
+  geom_abline(
+    intercept = 0,
+    slope = 1,
+    linetype = "dashed",
+    color = "gray60"
+  ) +
+  geom_point(
+    data = operating_point,
+    aes(x = FPR, y = TPR),
+    inherit.aes = FALSE,
+    color = "red",
+    size = 3
+  ) +
+  coord_equal() +
+  labs(
+    title = "ROC Curves on Testing Set",
+    x = "False Positive Rate",
+    y = "Recall (True Positive Rate)",
+    color = "Model"
+  ) +
+  theme(legend.position = "bottom") +
+  guides(color = guide_legend(ncol = 2))
+
+# display confusion matrix and ROC curves side by side
+p_cm + p_roc +
+  plot_layout(widths = c(1, 1.2))
+```
+
+Gradient boosting achieved the highest ROC-AUC (0.804), highest accuracy (72.7%), and lowest Brier score (0.177), indicating the strongest overall predictive performance. Random forest performed similarly and achieved the highest F1-score (0.680), while logistic regression models demonstrated higher recall at the expense of specificity and precision. At the optimized classification threshold of 0.41, gradient boosting correctly identified 67.7% of cancellations and 76.3% of non-cancellations. Given its overall performance, gradient boosting was selected as the preferred model.
+
+## Model Interpretation
+
+```{r model-interpretation, fig.width=10, fig.height=7, fig.cap="Figure 4: Gradient boosting variable importance (top) and partial dependence plots for the three most influential predictors (bottom)."}
+# variable importance for gradient boosting
+gbm_importance <- varImp(fit_gbm, scale = TRUE)
+
+importance_data <- gbm_importance$importance %>%
+  tibble::rownames_to_column("Predictor") %>%
+  slice_max(Overall, n = 10, with_ties = FALSE)
+
+p_importance <- ggplot(
+  importance_data,
+  aes(x = Overall, y = reorder(Predictor, Overall))
+) +
+  geom_segment(
+    aes(x = 0, xend = Overall, yend = Predictor),
+    color = "gray60"
+  ) +
+  geom_point(color = "#0072B2", size = 2.5) +
+  labs(
+    title = "Variable Importance",
+    x = "Relative Importance",
+    y = NULL
+  )
+
+# sample training observations to reduce computation time
+pdp_data <- train_x %>%
+  slice_sample(n = 2000)
+
+# reusable partial dependence function
+create_pdp <- function(variable, x_label) {
+
+  grid <- seq(
+    quantile(pdp_data[[variable]], 0.01),
+    quantile(pdp_data[[variable]], 0.99),
+    length.out = 30
+  )
+
+  # preserve integer values for count predictors
+  if (all(pdp_data[[variable]] %% 1 == 0)) {
+    grid <- unique(round(grid))
+  }
+
+  pdp_results <- map_dfr(grid, function(value) {
+
+    new_data <- pdp_data
+    new_data[[variable]] <- value
+
+    probabilities <- predict(
+      fit_gbm,
+      newdata = new_data,
+      type = "prob"
+    )$Canceled
+
+    tibble(
+      Value = value,
+      Probability = mean(probabilities)
+    )
+  })
+
+  ggplot(pdp_results, aes(Value, Probability)) +
+    geom_line(color = "#0072B2", linewidth = 1) +
+    geom_point(color = "#0072B2", size = 1.5) +
+    scale_y_continuous(
+      labels = scales::percent_format(),
+      limits = c(0, 1)
+    ) +
+    labs(
+      title = x_label,
+      x = x_label,
+      y = "Cancellation Probability"
+    )
+}
+
+# PDPs for the three most important predictors
+p_history <- create_pdp(
+  "previous_cancel_rate", "Previous Cancellation Rate"
+) +
+  scale_x_continuous(labels = scales::percent_format())
+
+p_requests <- create_pdp(
+  "total_of_special_requests", "Special Requests"
+)
+
+p_lead <- create_pdp(
+  "lead_time", "Lead Time (Days)"
+)
+
+# combine PDPs with a shared y-axis title
+p_pdp <- (p_history | p_requests | p_lead) +
+  plot_layout(axis_titles = "collect_y")
+
+# combine variable importance and PDPs
+(p_importance / p_pdp) +
+  plot_layout(heights = c(1.2, 1)) +
+  plot_annotation(
+    theme = theme(
+      plot.title = element_text(
+        hjust = 0.5,
+        face = "bold",
+        size = 16
+      )
+    )
+  ) &
+  theme(
+    plot.title = element_text(hjust = 0.5),
+    plot.margin = margin(5, 10, 5, 10)
+  )
+```
+
+After selecting gradient boosting as the preferred model, I examined the key drivers of its predictions. The variable importance plot identifies previous cancellation rate, total special requests, and lead time as the three most influential predictors. The partial dependence plots illustrate how each relates to predicted cancellation probability, averaging over the remaining predictors. Cancellation risk increases with historical cancellation rates and longer lead times, while bookings with at least one special request exhibit substantially lower predicted cancellation probabilities.
+
+## Conclusion & Recommendation
+
+Cancellations at the city hotel are predictable enough to act on, with gradient boosting reaching on AUC of 0.804 on the held-out 2017 bookings. At a 0.41 cutoff the model caught 67.7% of cancellations at the cost of about 3,700 false alarms. The model also correctly identified 76.3% of non-cancellations. Previous cancellation rate, special requests, and lead time were the top three predictors.
+
+From this analysis, I would recommend that the hotel management sent up a system sends a confirmation reminder to all flagged bookings. This reminder would be sent via email or phone various times in the weeks/months leading to the arrival date, allowing guests to confirm or cancel their bookings. 
+
+Another possibility is having a set threshold for the top three predictors (previous cancellation rate, special requests, lead time) that triggers an automatic flagging. For example, this could be any booking where the guest has a previous cancellation rate above 25% and/or 0 special requests, and/or 250+ day lead time (motivated by the partial dependence plots). This would be a more intuitive criterion for flagging than the "blackbox" approach of the GBM.
+
+These recommendations follow the assumption that it is not costly and/or time prohibitive to reach out to flagged bookings. An individual hotel should ultimately pick a cutoff that reflects their own contact costs and room-resale value.
+
+
+
+
